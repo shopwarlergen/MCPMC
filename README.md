@@ -78,11 +78,11 @@ Thêm server MCP kiểu `stdio`:
 - **Command:** `node`
 - **Args:** `["D:/mcpmc/mcp-server/index.js"]`
 
-Khởi động lại ứng dụng AI, bạn sẽ thấy biểu tượng 13 công cụ của `mcpmc` sẵn sàng phục vụ!
+Khởi động lại ứng dụng AI, bạn sẽ thấy biểu tượng 24 công cụ của `mcpmc` sẵn sàng phục vụ!
 
 ---
 
-## 🛠 Danh sách 13 công cụ có sẵn
+## 🛠 Danh sách 24 công cụ có sẵn
 
 | Tên công cụ | Nhóm | Công dụng |
 | :--- | :---: | :--- |
@@ -102,12 +102,20 @@ Khởi động lại ứng dụng AI, bạn sẽ thấy biểu tượng 13 công
 | `mc_parse_schematic` | 🏗️ Xây dựng (Auto-Build) | Đọc và phân tích file bản vẽ `.litematic` / `.schem` (kích thước, danh sách vật liệu) |
 | `mc_print_schematic` | 🏗️ Xây dựng (Auto-Build) | Tự động in bản vẽ vào game từ dưới lên trên theo tầng Y (2 lượt thông minh) |
 | `mc_verify_structure` | 🏗️ Xây dựng (Auto-Build) | Quét và đối chiếu độ chính xác 100% của công trình trong game so với bản vẽ gốc |
+| `mc_take_screenshot` | 🧪 Quan sát & Debug | Chụp framebuffer trên Render thread, resize theo `maxWidth` (mặc định 1280), lưu `run/mcpmc_screenshots/latest.png` và trả ảnh PNG base64 |
+| `mc_get_logs` | 🧪 Quan sát & Debug | Đọc tail file log (`latest` hoặc `autobuild`), hỗ trợ regex `filter` và tự bỏ spam `GL_INVALID_ENUM` / `OpenGL debug message` |
+| `mc_get_gui_state` | 🖥️ GUI & Input | Đọc `screenClass`, `title`, kích thước cửa sổ (`width`, `height`, `scaledWidth`, `scaledHeight`) và danh sách widget click được |
+| `mc_click_gui` | 🖥️ GUI & Input | Gửi sự kiện click chuột tại tọa độ scaled `(x, y, button=0)` vào màn hình GUI đang mở |
+| `mc_press_key` | 🖥️ GUI & Input | Nhấn/nhả phím theo tên (`B`, `H`, `ESC`, `E`, `W`, `A`, `S`, `D`, `SPACE`...) qua luồng phím chuẩn của Minecraft |
+| `mc_get_region_blocks` | 👁️ Mắt (Đọc) | Quét nhanh vùng tối đa `16x16x16`, trả JSON gọn các block khác `air` kèm `facing`, `waterlogged`, `delay`, `mode`, `half`, `fluidLevel` |
+| `mc_set_movement` | 🖐️ Tay (Hành động) | Giữ các phím di chuyển trong `durationMs` (tối đa `5000ms`), tự động nhả toàn bộ phím khi hết giờ/lỗi/ngắt kết nối |
+| `mc_wait_ticks` | ⏱️ Điều phối | Chờ đúng `count` client tick (tối đa `400` tick) và trả tóm tắt `{ tick, pos, chatCount, screenClass }` |
 
 ---
 
 ## 🔒 Tính năng bảo mật & An toàn
 - **Chỉ kết nối nội bộ (Loopback only):** WebSocket mod chỉ lắng nghe trên `127.0.0.1`, tuyệt đối không mở ra ngoài Internet, ngăn ngừa hoàn toàn nguy cơ bị can thiệp từ xa.
-- **Bảo vệ luồng chính (Thread-safe):** Mọi hành động của AI đều được đồng bộ chặt chẽ với tick chính của Minecraft với cơ chế timeout tự động 3 giây, đảm bảo game không bao giờ bị giật lag hay treo client.
+- **Bảo vệ luồng chính (Thread-safe):** Mọi thao tác đọc/ghi thế giới, chụp ảnh, GUI và input đều chạy trên Render thread (`MinecraftClient.execute`) với cơ chế timeout 5 giây, đảm bảo game không bị treo client.
 
 ---
 

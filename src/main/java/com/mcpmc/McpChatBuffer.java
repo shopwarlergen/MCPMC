@@ -56,6 +56,10 @@ public class McpChatBuffer {
         return arr;
     }
 
+    public static int size() {
+        return BUFFER.size();
+    }
+
     public static void clear() {
         BUFFER.clear();
     }

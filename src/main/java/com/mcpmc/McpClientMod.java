@@ -3,6 +3,7 @@ package com.mcpmc;
 import com.mojang.logging.LogUtils;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import org.slf4j.Logger;
 
@@ -16,9 +17,13 @@ public class McpClientMod implements ClientModInitializer {
         // Khởi động WebSocket server
         McpBridgeServer.startServer();
 
-        // Đăng ký sự kiện tắt game để dừng WebSocket Server êm ái
+        // Đăng ký bộ đếm tick cho wait_ticks và quản lý thời gian giữ phím set_movement
+        ClientTickEvents.END_CLIENT_TICK.register(McpTickController::onEndClientTick);
+
+        // Đăng ký sự kiện tắt game để dừng WebSocket Server và nhả phím êm ái
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
             LOG.info("[MCPMC] Client đang dừng, giải phóng WebSocket Server...");
+            McpTickController.onClientStopping(client);
             McpBridgeServer.stopServer();
         });
 

@@ -10,7 +10,7 @@ import { printSchematic, verifyStructure } from "./schematic-printer.js";
 // CẤU HÌNH & QUẢN LÝ KẾT NỐI WEBSOCKET
 // ==========================================
 const WS_URL = process.env.MC_MCP_WS_URL || "ws://127.0.0.1:8765";
-const REQUEST_TIMEOUT_MS = 4500;
+const REQUEST_TIMEOUT_MS = 5500;
 const RECONNECT_INTERVAL_MS = 2500;
 
 let ws = null;
@@ -93,7 +93,7 @@ function scheduleReconnect() {
   }, RECONNECT_INTERVAL_MS);
 }
 
-function sendWsRequest(method, params = {}) {
+function sendWsRequest(method, params = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
       return reject(
@@ -108,8 +108,8 @@ function sendWsRequest(method, params = {}) {
 
     const timer = setTimeout(() => {
       pendingRequests.delete(id);
-      reject(new Error(`Yêu cầu '${method}' tới Minecraft bị quá thời gian chờ (${REQUEST_TIMEOUT_MS}ms).`));
-    }, REQUEST_TIMEOUT_MS);
+      reject(new Error(`Yêu cầu '${method}' tới Minecraft bị quá thời gian chờ (${timeoutMs}ms).`));
+    }, timeoutMs);
 
     pendingRequests.set(id, { resolve, reject, timer });
 
@@ -123,11 +123,11 @@ function sendWsRequest(method, params = {}) {
   });
 }
 
-async function callBridge(method, params = {}) {
+async function callBridge(method, params = {}, { timeoutMs = REQUEST_TIMEOUT_MS, compact = false } = {}) {
   try {
-    const data = await sendWsRequest(method, params);
+    const data = await sendWsRequest(method, params, timeoutMs);
     return {
-      content: [{ type: "text", text: JSON.stringify(data, null, 2) }]
+      content: [{ type: "text", text: compact ? JSON.stringify(data) : JSON.stringify(data, null, 2) }]
     };
   } catch (err) {
     return {
@@ -138,7 +138,7 @@ async function callBridge(method, params = {}) {
 }
 
 // ==========================================
-// KHỞI TẠO MCP SERVER & ĐĂNG KÝ 13 TOOLS
+// KHỞI TẠO MCP SERVER & ĐĂNG KÝ 24 TOOLS
 // ==========================================
 const server = new McpServer({
   name: "minecraft-mcp-server",
@@ -389,6 +389,123 @@ server.tool(
       };
     }
   }
+);
+
+// ==========================================
+// 8 TOOLS MỚI: CHỤP ẢNH, LOG, GUI, VÙNG BLOCK, DI CHUYỂN & CHỜ TICK
+// ==========================================
+
+// Tool 17: mc_take_screenshot
+server.tool(
+  "mc_take_screenshot",
+  "Chụp ảnh framebuffer hiện tại của Minecraft trên Render thread, tự động resize nếu rộng hơn maxWidth, lưu vào run/mcpmc_screenshots/latest.png và trả về ảnh PNG (base64 image block) kèm metadata gọn.",
+  {
+    maxWidth: z.number().int().min(64).max(3840).default(1280).describe("Chiều rộng tối đa của ảnh PNG (64..3840, mặc định 1280)"),
+    includeBase64: z.boolean().default(true).describe("Trả kèm dữ liệu ảnh PNG dạng MCP image block để AI quan sát trực tiếp (mặc định: true)")
+  },
+  async ({ maxWidth, includeBase64 }) => {
+    try {
+      const data = await sendWsRequest("take_screenshot", { maxWidth, includeBase64 }, 6500);
+      const { base64, ...meta } = data || {};
+      const content = [{ type: "text", text: JSON.stringify(meta) }];
+      if (base64) {
+        content.push({ type: "image", data: base64, mimeType: "image/png" });
+      }
+      return { content };
+    } catch (err) {
+      return {
+        content: [{ type: "text", text: `[Lỗi Screenshot] ${err.message}` }],
+        isError: true
+      };
+    }
+  }
+);
+
+// Tool 18: mc_get_logs
+server.tool(
+  "mc_get_logs",
+  "Đọc các dòng cuối file log game (latest.log hoặc autobuild debug log), hỗ trợ lọc regex và tự động loại bỏ spam GL_INVALID_ENUM / OpenGL debug message để tiết kiệm token.",
+  {
+    source: z.enum(["latest", "autobuild"]).default("latest").describe("Nguồn log: 'latest' (logs/latest.log) hoặc 'autobuild' (autobuildfarm-debug.log)"),
+    lines: z.number().int().min(1).max(500).default(120).describe("Số dòng tối đa cần lấy (1..500, mặc định 120)"),
+    filter: z.string().default("").describe("Biểu thức chính quy (regex) tùy chọn để lọc dòng log")
+  },
+  async (args) => callBridge("get_logs", args, { compact: true })
+);
+
+// Tool 19: mc_get_gui_state
+server.tool(
+  "mc_get_gui_state",
+  "Đọc trạng thái màn hình GUI đang mở: screenClass, title, kích thước cửa sổ (width, height, scaledWidth, scaledHeight) và danh sách các widget/nút bấm có thể click (x, y, w, h, label, active).",
+  {},
+  async () => callBridge("get_gui_state", {}, { compact: true })
+);
+
+// Tool 20: mc_click_gui
+server.tool(
+  "mc_click_gui",
+  "Gửi sự kiện click chuột vào màn hình GUI đang mở tại tọa độ scaled (x, y) trên Render thread.",
+  {
+    x: z.number().describe("Tọa độ X (scaled GUI coordinates)"),
+    y: z.number().describe("Tọa độ Y (scaled GUI coordinates)"),
+    button: z.number().int().min(0).max(2).default(0).describe("Nút chuột: 0 (trái), 1 (phải), 2 (giữa)")
+  },
+  async (args) => callBridge("click_gui", args, { compact: true })
+);
+
+// Tool 21: mc_press_key
+server.tool(
+  "mc_press_key",
+  "Nhấn và nhả một phím theo tên (ví dụ: B, H, ESC, E, W, A, S, D, SPACE, ENTER, TAB, F3...) qua luồng bàn phím chuẩn của Minecraft.",
+  {
+    key: z.string().min(1).max(32).describe("Tên phím (vd: B, H, ESC, E, W, A, S, D, SPACE)")
+  },
+  async (args) => callBridge("press_key", args, { compact: true })
+);
+
+// Tool 22: mc_get_region_blocks
+server.tool(
+  "mc_get_region_blocks",
+  "Quét nhanh một vùng 3D tối đa 16x16x16 block và trả về JSON gọn các block khác air kèm thuộc tính quan trọng (facing, waterlogged, delay, mode, half, fluidLevel).",
+  {
+    x1: z.number().int().describe("Tọa độ X góc 1"),
+    y1: z.number().int().describe("Tọa độ Y góc 1"),
+    z1: z.number().int().describe("Tọa độ Z góc 1"),
+    x2: z.number().int().describe("Tọa độ X góc 2"),
+    y2: z.number().int().describe("Tọa độ Y góc 2"),
+    z2: z.number().int().describe("Tọa độ Z góc 2")
+  },
+  async (args) => callBridge("get_region_blocks", args, { compact: true })
+);
+
+// Tool 23: mc_set_movement
+server.tool(
+  "mc_set_movement",
+  "Giữ các phím di chuyển (forward, back, left, right, jump, sneak, sprint) trong durationMs (tối đa 5000ms) và tự động nhả toàn bộ phím khi hết giờ hoặc có lỗi/ngắt kết nối.",
+  {
+    forward: z.boolean().default(false).describe("Giữ phím đi tới (W)"),
+    back: z.boolean().default(false).describe("Giữ phím đi lùi (S)"),
+    left: z.boolean().default(false).describe("Giữ phím sang trái (A)"),
+    right: z.boolean().default(false).describe("Giữ phím sang phải (D)"),
+    jump: z.boolean().default(false).describe("Giữ phím nhảy (SPACE)"),
+    sneak: z.boolean().default(false).describe("Giữ phím cúi/lén (SHIFT)"),
+    sprint: z.boolean().default(false).describe("Giữ phím chạy nhanh (CTRL)"),
+    durationMs: z.number().int().min(50).max(5000).default(500).describe("Thời lượng giữ phím tính bằng ms (50..5000, mặc định 500)")
+  },
+  async (args) => callBridge("set_movement", args, { timeoutMs: (args.durationMs ?? 500) + 6000, compact: true })
+);
+
+// Tool 24: mc_wait_ticks
+server.tool(
+  "mc_wait_ticks",
+  "Chờ đúng count client tick (1..400, mặc định 20 tick ~ 1s) rồi trả về tóm tắt { tick, pos, chatCount, screenClass } để tránh spam poll.",
+  {
+    count: z.number().int().min(1).max(400).default(20).describe("Số client tick cần chờ (1..400, mặc định 20)")
+  },
+  async (args) => callBridge("wait_ticks", args, {
+    timeoutMs: Math.min(46000, Math.max(6000, (args.count ?? 20) * 100 + 6000)),
+    compact: true
+  })
 );
 
 // ==========================================

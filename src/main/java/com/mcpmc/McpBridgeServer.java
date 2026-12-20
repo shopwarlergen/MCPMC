@@ -81,6 +81,7 @@ public class McpBridgeServer extends WebSocketServer {
     @Override
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
         LOG.info("[MCP-Bridge] AI Agent MCP Client đã đóng kết nối (mã: {}, lý do: {})", code, reason);
+        McpTickController.releaseMovementIfOwned(conn);
     }
 
     @Override
@@ -126,11 +127,16 @@ public class McpBridgeServer extends WebSocketServer {
         }
 
         CompletableFuture<String> future = new CompletableFuture<>();
+        long timeoutMs = computeTimeoutMs(finalMethod, finalParams);
+        boolean requiresWorld = methodRequiresWorld(finalMethod);
 
         mc.execute(() -> {
             try {
-                if (mc.player == null || mc.world == null) {
+                if (requiresWorld && (mc.player == null || mc.world == null)) {
                     future.complete(McpProtocol.error(finalId, McpProtocol.ERR_NOT_IN_WORLD, "Người chơi chưa tham gia thế giới hoặc server."));
+                    return;
+                }
+                if (handleAsync(mc, conn, finalId, finalMethod, finalParams, future)) {
                     return;
                 }
                 JsonObject result = dispatch(mc, finalMethod, finalParams);
@@ -143,13 +149,14 @@ public class McpBridgeServer extends WebSocketServer {
             }
         });
 
-        // 3000ms hard timeout limit
-        future.orTimeout(3000, TimeUnit.MILLISECONDS)
+        // Hard timeout limit (5000ms default, dynamic for wait_ticks / set_movement)
+        final long effectiveTimeout = timeoutMs;
+        future.orTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
             .whenComplete((responseStr, throwable) -> {
                 try {
                     if (throwable instanceof TimeoutException) {
                         conn.send(McpProtocol.error(finalId, McpProtocol.ERR_MAIN_THREAD_TIMEOUT,
-                            "Luồng chính Minecraft không phản hồi trong 3000ms."));
+                            "Luồng chính Minecraft không phản hồi trong " + effectiveTimeout + "ms."));
                     } else if (throwable != null) {
                         conn.send(McpProtocol.error(finalId, McpProtocol.ERR_INTERNAL,
                             "Lỗi timeout/thực thi: " + throwable.getMessage()));
@@ -160,6 +167,72 @@ public class McpBridgeServer extends WebSocketServer {
                     LOG.error("[MCP-Bridge] Không thể gửi phản hồi về client: ", sendEx);
                 }
             });
+    }
+
+    private static boolean methodRequiresWorld(String method) {
+        return switch (method) {
+            case "take_screenshot", "get_logs", "get_gui_state", "click_gui", "press_key", "wait_ticks" -> false;
+            default -> true;
+        };
+    }
+
+    private static long computeTimeoutMs(String method, JsonObject params) {
+        if ("set_movement".equals(method)) {
+            int durationMs = 500;
+            if (params != null && params.has("durationMs")) {
+                try {
+                    durationMs = Math.max(50, Math.min(params.get("durationMs").getAsInt(), 5000));
+                } catch (Exception ignored) {}
+            }
+            return durationMs + 5000L;
+        }
+        if ("wait_ticks".equals(method)) {
+            int count = 20;
+            if (params != null && params.has("count")) {
+                try {
+                    count = Math.max(1, Math.min(params.get("count").getAsInt(), 400));
+                } catch (Exception ignored) {}
+            }
+            // Allow up to 100ms/tick (background 10 FPS) plus 5s safety margin, capped at 45s
+            return Math.min(45000L, Math.max(5000L, count * 100L + 5000L));
+        }
+        return 5000L;
+    }
+
+    private boolean handleAsync(
+        MinecraftClient mc,
+        WebSocket conn,
+        String reqId,
+        String method,
+        JsonObject params,
+        CompletableFuture<String> future
+    ) {
+        return switch (method) {
+            case "take_screenshot" -> {
+                McpDebugService.takeScreenshot(mc, reqId, params, future);
+                yield true;
+            }
+            case "set_movement" -> {
+                McpTickController.startMovement(mc, conn, reqId, params, future);
+                yield true;
+            }
+            case "wait_ticks" -> {
+                int count = 20;
+                if (params != null && params.has("count")) {
+                    try {
+                        count = params.get("count").getAsInt();
+                    } catch (Exception e) {
+                        throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Tham số 'count' phải là số nguyên.");
+                    }
+                }
+                if (count < 1 || count > 400) {
+                    throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Tham số 'count' phải trong khoảng 1..400 tick.");
+                }
+                McpTickController.registerWaitTicks(mc, reqId, count, future);
+                yield true;
+            }
+            default -> false;
+        };
     }
 
     private JsonObject dispatch(MinecraftClient mc, String method, JsonObject params) {
@@ -178,6 +251,12 @@ public class McpBridgeServer extends WebSocketServer {
             case "close_current_screen" -> McpActionExecutor.closeCurrentScreen(mc);
             case "look_at" -> McpActionExecutor.lookAt(mc, params);
             case "interact_block" -> McpActionExecutor.interactBlock(mc, params);
+            // New debug, GUI, log, and region inspection tools
+            case "get_logs" -> McpDebugService.getLogs(mc, params);
+            case "get_gui_state" -> McpDebugService.getGuiState(mc);
+            case "click_gui" -> McpDebugService.clickGui(mc, params);
+            case "press_key" -> McpDebugService.pressKey(mc, params);
+            case "get_region_blocks" -> McpDebugService.getRegionBlocks(mc, params);
             default -> throw new McpException(McpProtocol.ERR_UNKNOWN_METHOD, "Phương thức không được hỗ trợ: " + method);
         };
     }
