@@ -165,10 +165,12 @@ public class McpActionExecutor {
         float pitch = (float) Math.toDegrees(-Math.atan2(dy, distXZ));
 
         player.setYaw(yaw);
+        player.setHeadYaw(yaw);
         player.setPitch(pitch);
 
         JsonObject res = new JsonObject();
         res.addProperty("yaw", Math.round(yaw * 100.0) / 100.0);
+        res.addProperty("headYaw", Math.round(yaw * 100.0) / 100.0);
         res.addProperty("pitch", Math.round(pitch * 100.0) / 100.0);
         return res;
     }
@@ -215,9 +217,15 @@ public class McpActionExecutor {
         float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
         float pitch = (float) Math.toDegrees(-Math.atan2(dy, distXZ));
         player.setYaw(yaw);
+        player.setHeadYaw(yaw);
         player.setPitch(pitch);
 
-        BlockHitResult hitResult = new BlockHitResult(center, face, pos, false);
+        Vec3d hitPos = center.add(
+            face.getOffsetX() * 0.5,
+            face.getOffsetY() * 0.5,
+            face.getOffsetZ() * 0.5
+        );
+        BlockHitResult hitResult = new BlockHitResult(hitPos, face, pos, false);
         ActionResult result = mc.interactionManager.interactBlock(player, Hand.MAIN_HAND, hitResult);
 
         JsonObject res = new JsonObject();
@@ -229,6 +237,38 @@ public class McpActionExecutor {
         posObj.addProperty("y", y);
         posObj.addProperty("z", z);
         res.add("pos", posObj);
+        return res;
+    }
+
+    public static JsonObject useItem(MinecraftClient mc, JsonObject params) {
+        ClientPlayerEntity player = mc.player;
+        if (player == null || mc.interactionManager == null) {
+            throw new McpException(McpProtocol.ERR_NOT_IN_WORLD, "Người chơi chưa tham gia thế giới.");
+        }
+
+        String handStr = "MAIN";
+        if (params != null && params.has("hand") && !params.get("hand").isJsonNull()) {
+            handStr = params.get("hand").getAsString().trim().toUpperCase(Locale.ROOT);
+        }
+
+        Hand hand;
+        if ("MAIN".equals(handStr) || "MAIN_HAND".equals(handStr)) {
+            hand = Hand.MAIN_HAND;
+            handStr = "MAIN";
+        } else if ("OFF".equals(handStr) || "OFF_HAND".equals(handStr)) {
+            hand = Hand.OFF_HAND;
+            handStr = "OFF";
+        } else {
+            throw new McpException(McpProtocol.ERR_INVALID_PARAMS,
+                "Tham số 'hand' không hợp lệ: '" + handStr + "'. Hỗ trợ: 'MAIN', 'OFF'.");
+        }
+
+        ActionResult result = mc.interactionManager.interactItem(player, hand);
+
+        JsonObject res = new JsonObject();
+        res.addProperty("success", true);
+        res.addProperty("hand", handStr);
+        res.addProperty("result", result.toString());
         return res;
     }
 }

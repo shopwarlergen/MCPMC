@@ -12,4 +12,7 @@ public interface MouseInvoker {
 
     @Invoker("onMouseButton")
     void mcpmc$onMouseButton(long window, MouseInput input, int action);
+
+    @Invoker("onMouseScroll")
+    void mcpmc$onMouseScroll(long window, double horizontal, double vertical);
 }

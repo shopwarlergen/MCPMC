@@ -138,11 +138,11 @@ async function callBridge(method, params = {}, { timeoutMs = REQUEST_TIMEOUT_MS,
 }
 
 // ==========================================
-// KHỞI TẠO MCP SERVER & ĐĂNG KÝ 24 TOOLS
+// KHỞI TẠO MCP SERVER & ĐĂNG KÝ 28 TOOLS
 // ==========================================
 const server = new McpServer({
   name: "minecraft-mcp-server",
-  version: "1.0.0"
+  version: "1.1.0"
 });
 
 // Tool 1: mc_get_player_status
@@ -398,14 +398,14 @@ server.tool(
 // Tool 17: mc_take_screenshot
 server.tool(
   "mc_take_screenshot",
-  "Chụp ảnh framebuffer hiện tại của Minecraft trên Render thread, tự động resize nếu rộng hơn maxWidth, lưu vào run/mcpmc_screenshots/latest.png và trả về ảnh PNG (base64 image block) kèm metadata gọn.",
+  "Chụp ảnh framebuffer hiện tại của Minecraft trên Render thread (nén PNG, ghi đĩa và encode Base64 ở background thread), resize nếu rộng hơn maxWidth, lưu vào run/mcpmc_screenshots/latest.png và trả về ảnh PNG (base64 image block) kèm metadata gọn.",
   {
     maxWidth: z.number().int().min(64).max(3840).default(1280).describe("Chiều rộng tối đa của ảnh PNG (64..3840, mặc định 1280)"),
     includeBase64: z.boolean().default(true).describe("Trả kèm dữ liệu ảnh PNG dạng MCP image block để AI quan sát trực tiếp (mặc định: true)")
   },
   async ({ maxWidth, includeBase64 }) => {
     try {
-      const data = await sendWsRequest("take_screenshot", { maxWidth, includeBase64 }, 6500);
+      const data = await sendWsRequest("take_screenshot", { maxWidth, includeBase64 }, 8500);
       const { base64, ...meta } = data || {};
       const content = [{ type: "text", text: JSON.stringify(meta) }];
       if (base64) {
@@ -424,11 +424,14 @@ server.tool(
 // Tool 18: mc_get_logs
 server.tool(
   "mc_get_logs",
-  "Đọc các dòng cuối file log game (latest.log hoặc autobuild debug log), hỗ trợ lọc regex và tự động loại bỏ spam GL_INVALID_ENUM / OpenGL debug message để tiết kiệm token.",
+  "Đọc các dòng cuối file log game trên luồng nền (không block Render thread), hỗ trợ lọc regex và tự động loại bỏ spam GL_INVALID_ENUM / OpenGL debug message để tiết kiệm token.",
   {
-    source: z.enum(["latest", "autobuild"]).default("latest").describe("Nguồn log: 'latest' (logs/latest.log) hoặc 'autobuild' (autobuildfarm-debug.log)"),
+    source: z
+      .enum(["latest", "autobuild", "launcher", "crash"])
+      .default("latest")
+      .describe("Nguồn log: 'latest' (logs/latest.log), 'autobuild' (autobuildfarm-debug.log), 'launcher' (logs/launcher_log.txt), 'crash' (file mới nhất trong crash-reports/)"),
     lines: z.number().int().min(1).max(500).default(120).describe("Số dòng tối đa cần lấy (1..500, mặc định 120)"),
-    filter: z.string().default("").describe("Biểu thức chính quy (regex) tùy chọn để lọc dòng log")
+    filter: z.string().max(256).default("").describe("Biểu thức chính quy (regex, tối đa 256 ký tự) tùy chọn để lọc dòng log")
   },
   async (args) => callBridge("get_logs", args, { compact: true })
 );
@@ -436,7 +439,7 @@ server.tool(
 // Tool 19: mc_get_gui_state
 server.tool(
   "mc_get_gui_state",
-  "Đọc trạng thái màn hình GUI đang mở: screenClass, title, kích thước cửa sổ (width, height, scaledWidth, scaledHeight) và danh sách các widget/nút bấm có thể click (x, y, w, h, label, active).",
+  "Đọc trạng thái màn hình GUI đang mở: screenClass, title, kích thước cửa sổ (width, height, scaledWidth, scaledHeight) và danh sách ClickableWidget vanilla (các GUI tự vẽ dùng HitboxRegistry sẽ trả widgets: []).",
   {},
   async () => callBridge("get_gui_state", {}, { compact: true })
 );
@@ -456,24 +459,34 @@ server.tool(
 // Tool 21: mc_press_key
 server.tool(
   "mc_press_key",
-  "Nhấn và nhả một phím theo tên (ví dụ: B, H, ESC, E, W, A, S, D, SPACE, ENTER, TAB, F3...) qua luồng bàn phím chuẩn của Minecraft.",
+  "Nhấn và nhả một phím theo tên (B, H, ESC, E, W, A, S, D, SPACE, ENTER, TAB, F3...) qua luồng phím chuẩn của Minecraft. Hỗ trợ tổ hợp modifiers (shift, ctrl, alt) và giữ phím holdTicks (0..40 tick).",
   {
-    key: z.string().min(1).max(32).describe("Tên phím (vd: B, H, ESC, E, W, A, S, D, SPACE)")
+    key: z.string().min(1).max(32).describe("Tên phím (vd: B, H, ESC, E, W, A, S, D, SPACE)"),
+    modifiers: z
+      .array(z.enum(["shift", "ctrl", "alt"]))
+      .default([])
+      .describe("Các phím bổ trợ đi kèm (tùy chọn): shift, ctrl, alt"),
+    holdTicks: z.number().int().min(0).max(40).default(0).describe("Số client tick giữ phím trước khi nhả (0 = nhấn nhanh, tối đa 40)")
   },
-  async (args) => callBridge("press_key", args, { compact: true })
+  async (args) => callBridge("press_key", args, {
+    timeoutMs: Math.min(16000, Math.max(5500, (args.holdTicks ?? 0) * 100 + 5500)),
+    compact: true
+  })
 );
 
 // Tool 22: mc_get_region_blocks
 server.tool(
   "mc_get_region_blocks",
-  "Quét nhanh một vùng 3D tối đa 16x16x16 block và trả về JSON gọn các block khác air kèm thuộc tính quan trọng (facing, waterlogged, delay, mode, half, fluidLevel).",
+  "Quét nhanh một vùng 3D tối đa 16x16x16 block và trả về JSON gọn các block khác air (id rút gọn không tiền tố minecraft:) kèm thuộc tính (facing, waterlogged, delay, mode, half, fluidLevel). Hỗ trợ regex filter và giới hạn maxBlocks.",
   {
     x1: z.number().int().describe("Tọa độ X góc 1"),
     y1: z.number().int().describe("Tọa độ Y góc 1"),
     z1: z.number().int().describe("Tọa độ Z góc 1"),
     x2: z.number().int().describe("Tọa độ X góc 2"),
     y2: z.number().int().describe("Tọa độ Y góc 2"),
-    z2: z.number().int().describe("Tọa độ Z góc 2")
+    z2: z.number().int().describe("Tọa độ Z góc 2"),
+    filter: z.string().max(256).default("").describe("Regex/substring tùy chọn để lọc block id (vd: 'hopper|observer|water')"),
+    maxBlocks: z.number().int().min(1).max(2048).default(512).describe("Giới hạn số block trả về (1..2048, mặc định 512)")
   },
   async (args) => callBridge("get_region_blocks", args, { compact: true })
 );
@@ -481,7 +494,7 @@ server.tool(
 // Tool 23: mc_set_movement
 server.tool(
   "mc_set_movement",
-  "Giữ các phím di chuyển (forward, back, left, right, jump, sneak, sprint) trong durationMs (tối đa 5000ms) và tự động nhả toàn bộ phím khi hết giờ hoặc có lỗi/ngắt kết nối.",
+  "Giữ các phím di chuyển (forward, back, left, right, jump, sneak, sprint) trong durationMs (tối đa 5000ms) và tự động nhả toàn bộ phím khi hết giờ, mở GUI, rời thế giới hoặc ngắt kết nối.",
   {
     forward: z.boolean().default(false).describe("Giữ phím đi tới (W)"),
     back: z.boolean().default(false).describe("Giữ phím đi lùi (S)"),
@@ -504,6 +517,59 @@ server.tool(
   },
   async (args) => callBridge("wait_ticks", args, {
     timeoutMs: Math.min(46000, Math.max(6000, (args.count ?? 20) * 100 + 6000)),
+    compact: true
+  })
+);
+
+// Tool 25: mc_scroll_gui
+server.tool(
+  "mc_scroll_gui",
+  "Gửi sự kiện cuộn chuột vào màn hình GUI đang mở tại tọa độ scaled (x, y) trên Render thread (hữu ích cho tab Rương / Cài đặt tự vẽ).",
+  {
+    x: z.number().describe("Tọa độ X (scaled GUI coordinates)"),
+    y: z.number().describe("Tọa độ Y (scaled GUI coordinates)"),
+    verticalAmount: z.number().describe("Lượng cuộn dọc (dương: lên, âm: xuống)"),
+    horizontalAmount: z.number().default(0).describe("Lượng cuộn ngang (mặc định 0)")
+  },
+  async (args) => callBridge("scroll_gui", args, { compact: true })
+);
+
+// Tool 26: mc_type_text
+server.tool(
+  "mc_type_text",
+  "Nhập chuỗi ký tự Unicode vào ô nhập liệu đang focus trên màn hình GUI đang mở (qua Keyboard.onChar).",
+  {
+    text: z.string().min(1).max(512).describe("Chuỗi ký tự cần nhập (1..512 ký tự)")
+  },
+  async (args) => callBridge("type_text", args, { compact: true })
+);
+
+// Tool 27: mc_use_item
+server.tool(
+  "mc_use_item",
+  "Sử dụng vật phẩm trên tay chính hoặc tay phụ (interactionManager.interactItem — vd: đổ/múc xô nước, xô lava, ăn đồ ăn).",
+  {
+    hand: z.enum(["MAIN", "OFF"]).default("MAIN").describe("Tay sử dụng vật phẩm: 'MAIN' hoặc 'OFF' (mặc định 'MAIN')")
+  },
+  async (args) => callBridge("use_item", args, { compact: true })
+);
+
+// Tool 28: mc_attack_block
+server.tool(
+  "mc_attack_block",
+  "Đánh hoặc đào một khối trong tầm với 4.5 block (gọi attackBlock và updateBlockBreakingProgress nếu durationTicks > 1).",
+  {
+    x: z.number().int().describe("Tọa độ X của khối"),
+    y: z.number().int().describe("Tọa độ Y của khối"),
+    z: z.number().int().describe("Tọa độ Z của khối"),
+    direction: z
+      .enum(["UP", "DOWN", "NORTH", "SOUTH", "EAST", "WEST"])
+      .optional()
+      .describe("Mặt khối cần đánh/đào (mặc định tự chọn mặt hướng về người chơi)"),
+    durationTicks: z.number().int().min(1).max(200).default(1).describe("Số tick giữ đào (1..200, mặc định 1)")
+  },
+  async (args) => callBridge("attack_block", args, {
+    timeoutMs: Math.min(31000, Math.max(5500, (args.durationTicks ?? 1) * 100 + 5500)),
     compact: true
   })
 );

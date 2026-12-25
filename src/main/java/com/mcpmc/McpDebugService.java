@@ -1,6 +1,7 @@
 package com.mcpmc;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcpmc.mixin.KeyboardInvoker;
 import com.mcpmc.mixin.MouseInvoker;
@@ -12,6 +13,7 @@ import net.minecraft.client.gui.ParentElement;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.widget.ClickableWidget;
 import net.minecraft.client.gui.widget.TextFieldWidget;
+import net.minecraft.client.input.CharInput;
 import net.minecraft.client.input.KeyInput;
 import net.minecraft.client.input.MouseInput;
 import net.minecraft.client.texture.NativeImage;
@@ -21,8 +23,12 @@ import net.minecraft.fluid.FluidState;
 import net.minecraft.registry.Registries;
 import net.minecraft.state.property.Property;
 import net.minecraft.util.math.BlockPos;
+import org.java_websocket.WebSocket;
 import org.lwjgl.glfw.GLFW;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
@@ -30,21 +36,39 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
+import java.util.stream.Stream;
 
 /**
  * Debug, observation, GUI automation, and region inspection tools for AI agents.
- * All Minecraft world, framebuffer, GUI, and input operations run strictly on the Render thread.
+ * World, framebuffer, GUI, and input calls run strictly on the Render thread.
+ * File I/O, PNG encoding, Base64 encoding, and log regex filtering run on a daemon background executor.
  */
 public class McpDebugService {
     private static final int MAX_REGION_AXIS = 16;
+    private static final int DEFAULT_MAX_BLOCKS = 512;
+    private static final int MAX_REGION_BLOCKS = 2048;
     private static final int DEFAULT_MAX_WIDTH = 1280;
     private static final int MIN_SCREENSHOT_WIDTH = 64;
     private static final int MAX_SCREENSHOT_WIDTH = 3840;
     private static final int DEFAULT_LOG_LINES = 120;
     private static final int MAX_LOG_LINES = 500;
-    private static final long MAX_LOG_TAIL_BYTES = 1024L * 1024L; // Read at most 1MB from EOF
+    private static final int MAX_REGEX_LENGTH = 256;
+    private static final int MAX_TYPE_TEXT_LENGTH = 512;
+    private static final int MAX_HOLD_TICKS = 40;
+    private static final long MAX_LOG_TAIL_BYTES = 1024L * 1024L;
+    private static final long MAX_LOG_REGEX_NANOS = 500_000_000L; // 500ms budget
+
+    private static final AtomicInteger IO_THREAD_IDX = new AtomicInteger(1);
+    private static final ExecutorService IO_EXECUTOR = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "MCP-IO-" + IO_THREAD_IDX.getAndIncrement());
+        t.setDaemon(true);
+        return t;
+    });
 
     private static final Set<String> REGION_PROPS = Set.of(
         "facing", "waterlogged", "delay", "mode", "half", "level"
@@ -52,21 +76,15 @@ public class McpDebugService {
 
     private static final Map<String, Integer> KEY_MAP = buildKeyMap();
 
+    public static void shutdown() {
+        IO_EXECUTOR.shutdownNow();
+    }
+
     private static Map<String, Integer> buildKeyMap() {
         Map<String, Integer> m = new HashMap<>();
-        // Letters A-Z
-        for (char c = 'A'; c <= 'Z'; c++) {
-            m.put(String.valueOf(c), GLFW.GLFW_KEY_A + (c - 'A'));
-        }
-        // Digits 0-9
-        for (char c = '0'; c <= '9'; c++) {
-            m.put(String.valueOf(c), GLFW.GLFW_KEY_0 + (c - '0'));
-        }
-        // Function keys F1-F12
-        for (int i = 1; i <= 12; i++) {
-            m.put("F" + i, GLFW.GLFW_KEY_F1 + (i - 1));
-        }
-        // Navigation & control
+        for (char c = 'A'; c <= 'Z'; c++) m.put(String.valueOf(c), GLFW.GLFW_KEY_A + (c - 'A'));
+        for (char c = '0'; c <= '9'; c++) m.put(String.valueOf(c), GLFW.GLFW_KEY_0 + (c - '0'));
+        for (int i = 1; i <= 12; i++) m.put("F" + i, GLFW.GLFW_KEY_F1 + (i - 1));
         m.put("ESC", GLFW.GLFW_KEY_ESCAPE);
         m.put("ESCAPE", GLFW.GLFW_KEY_ESCAPE);
         m.put("ENTER", GLFW.GLFW_KEY_ENTER);
@@ -89,7 +107,6 @@ public class McpDebugService {
         m.put("DOWN", GLFW.GLFW_KEY_DOWN);
         m.put("LEFT", GLFW.GLFW_KEY_LEFT);
         m.put("RIGHT", GLFW.GLFW_KEY_RIGHT);
-        // Modifiers
         m.put("SHIFT", GLFW.GLFW_KEY_LEFT_SHIFT);
         m.put("LSHIFT", GLFW.GLFW_KEY_LEFT_SHIFT);
         m.put("LEFT_SHIFT", GLFW.GLFW_KEY_LEFT_SHIFT);
@@ -106,7 +123,6 @@ public class McpDebugService {
         m.put("LEFT_ALT", GLFW.GLFW_KEY_LEFT_ALT);
         m.put("RALT", GLFW.GLFW_KEY_RIGHT_ALT);
         m.put("RIGHT_ALT", GLFW.GLFW_KEY_RIGHT_ALT);
-        // Punctuation
         m.put("SLASH", GLFW.GLFW_KEY_SLASH);
         m.put("/", GLFW.GLFW_KEY_SLASH);
         m.put("BACKSLASH", GLFW.GLFW_KEY_BACKSLASH);
@@ -125,9 +141,9 @@ public class McpDebugService {
     }
 
     /**
-     * 1. take_screenshot(maxWidth=1280, includeBase64=false)
-     * Captures the current Minecraft framebuffer on the Render thread, optionally resizes,
-     * saves to <runDir>/mcpmc_screenshots/latest.png, and optionally includes PNG base64.
+     * 1. take_screenshot(maxWidth=1280, includeBase64=true)
+     * Captures framebuffer and optionally resizes on the Render thread, copies pixels into memory,
+     * then compresses PNG, writes latest.png, and encodes Base64 on IO_EXECUTOR (no re-read from disk).
      */
     public static void takeScreenshot(
         MinecraftClient mc,
@@ -143,7 +159,7 @@ public class McpDebugService {
         }
         maxWidth = Math.max(MIN_SCREENSHOT_WIDTH, Math.min(maxWidth, MAX_SCREENSHOT_WIDTH));
 
-        boolean includeBase64 = false;
+        boolean includeBase64 = true;
         if (params != null && params.has("includeBase64")) {
             try {
                 includeBase64 = params.get("includeBase64").getAsBoolean();
@@ -158,6 +174,7 @@ public class McpDebugService {
 
         final int targetMaxWidth = maxWidth;
         final boolean emitBase64 = includeBase64;
+        final Path outDir = mc.runDirectory.toPath().resolve("mcpmc_screenshots");
 
         try {
             ScreenshotRecorder.takeScreenshot(fb, captured -> {
@@ -167,9 +184,15 @@ public class McpDebugService {
                 }
                 NativeImage outImage = null;
                 boolean ownsOut = false;
+                final int origW;
+                final int origH;
+                final int outW;
+                final int outH;
+                final int[] pixels;
+
                 try (NativeImage src = captured) {
-                    int origW = src.getWidth();
-                    int origH = src.getHeight();
+                    origW = src.getWidth();
+                    origH = src.getHeight();
                     if (origW > targetMaxWidth && origH > 0) {
                         int newW = targetMaxWidth;
                         int newH = Math.max(1, Math.round((float) origH * ((float) newW / (float) origW)));
@@ -180,31 +203,56 @@ public class McpDebugService {
                         outImage = src;
                     }
 
-                    Path outDir = mc.runDirectory.toPath().resolve("mcpmc_screenshots");
-                    Files.createDirectories(outDir);
-                    Path outPath = outDir.resolve("latest.png");
-                    outImage.writeTo(outPath);
-
-                    byte[] pngBytes = Files.readAllBytes(outPath);
-
-                    JsonObject res = new JsonObject();
-                    res.addProperty("path", outPath.toAbsolutePath().toString());
-                    res.addProperty("width", outImage.getWidth());
-                    res.addProperty("height", outImage.getHeight());
-                    res.addProperty("originalWidth", origW);
-                    res.addProperty("originalHeight", origH);
-                    res.addProperty("sizeBytes", pngBytes.length);
-                    if (emitBase64) {
-                        res.addProperty("base64", Base64.getEncoder().encodeToString(pngBytes));
+                    outW = outImage.getWidth();
+                    outH = outImage.getHeight();
+                    pixels = new int[outW * outH];
+                    for (int y = 0; y < outH; y++) {
+                        int rowOffset = y * outW;
+                        for (int x = 0; x < outW; x++) {
+                            pixels[rowOffset + x] = outImage.getColorArgb(x, y);
+                        }
                     }
-                    future.complete(McpProtocol.success(reqId, res));
                 } catch (Throwable t) {
-                    future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INTERNAL, "Lỗi xuất ảnh PNG: " + t.getMessage()));
+                    future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INTERNAL, "Lỗi đọc framebuffer: " + t.getMessage()));
+                    return;
                 } finally {
                     if (ownsOut && outImage != null) {
                         outImage.close();
                     }
                 }
+
+                // Offload PNG compression, disk write, and Base64 encoding to background thread
+                IO_EXECUTOR.execute(() -> {
+                    if (future.isDone()) return;
+                    try {
+                        BufferedImage buffered = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
+                        buffered.setRGB(0, 0, outW, outH, pixels, 0, outW);
+
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(4096, outW * outH / 4));
+                        if (!ImageIO.write(buffered, "png", baos)) {
+                            throw new IOException("Không tìm thấy PNG writer.");
+                        }
+                        byte[] pngBytes = baos.toByteArray();
+
+                        Files.createDirectories(outDir);
+                        Path outPath = outDir.resolve("latest.png");
+                        Files.write(outPath, pngBytes);
+
+                        JsonObject res = new JsonObject();
+                        res.addProperty("path", outPath.toAbsolutePath().toString());
+                        res.addProperty("width", outW);
+                        res.addProperty("height", outH);
+                        res.addProperty("originalWidth", origW);
+                        res.addProperty("originalHeight", origH);
+                        res.addProperty("sizeBytes", pngBytes.length);
+                        if (emitBase64) {
+                            res.addProperty("base64", Base64.getEncoder().encodeToString(pngBytes));
+                        }
+                        future.complete(McpProtocol.success(reqId, res));
+                    } catch (Throwable t) {
+                        future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INTERNAL, "Lỗi xuất ảnh PNG: " + t.getMessage()));
+                    }
+                });
             });
         } catch (Throwable t) {
             future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INTERNAL, "Không thể chụp framebuffer: " + t.getMessage()));
@@ -212,11 +260,33 @@ public class McpDebugService {
     }
 
     /**
-     * 2. get_logs(source="latest"|"autobuild", lines=120, filter="")
-     * Reads log tail from game dir, strips GL_INVALID_ENUM / OpenGL debug message spam,
-     * and optionally filters lines with a regex.
+     * 2. get_logs(source="latest"|"autobuild"|"launcher"|"crash", lines=120, filter="")
+     * Runs entirely on IO_EXECUTOR (off the Render thread) with regex length and time bounds.
      */
-    public static JsonObject getLogs(MinecraftClient mc, JsonObject params) {
+    public static void getLogsAsync(
+        Path runDir,
+        String reqId,
+        JsonObject params,
+        CompletableFuture<String> future
+    ) {
+        IO_EXECUTOR.execute(() -> {
+            if (future.isDone()) return;
+            try {
+                JsonObject result = readLogsInternal(runDir, params);
+                future.complete(McpProtocol.success(reqId, result));
+            } catch (McpException me) {
+                future.complete(McpProtocol.error(reqId, me.getCode(), me.getMessage()));
+            } catch (Throwable t) {
+                future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INTERNAL, "Không thể đọc file log: " + t.getMessage()));
+            }
+        });
+    }
+
+    private static JsonObject readLogsInternal(Path runDir, JsonObject params) {
+        if (runDir == null) {
+            throw new McpException(McpProtocol.ERR_INTERNAL, "runDirectory không khả dụng.");
+        }
+
         String source = "latest";
         if (params != null && params.has("source") && !params.get("source").isJsonNull()) {
             source = params.get("source").getAsString().trim().toLowerCase(Locale.ROOT);
@@ -234,6 +304,10 @@ public class McpDebugService {
         if (params != null && params.has("filter") && !params.get("filter").isJsonNull()) {
             filterStr = params.get("filter").getAsString();
         }
+        if (filterStr.length() > MAX_REGEX_LENGTH) {
+            throw new McpException(McpProtocol.ERR_INVALID_PARAMS,
+                "Regex filter quá dài (tối đa " + MAX_REGEX_LENGTH + " ký tự).");
+        }
         Pattern filterPattern = null;
         if (!filterStr.isEmpty()) {
             try {
@@ -243,43 +317,29 @@ public class McpDebugService {
             }
         }
 
-        Path runDir = mc.runDirectory.toPath();
-        Path logPath;
-        if ("latest".equals(source)) {
-            logPath = runDir.resolve("logs").resolve("latest.log");
-            if (!Files.isRegularFile(logPath)) {
-                throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Không tìm thấy file log: " + logPath.toAbsolutePath());
-            }
-        } else if ("autobuild".equals(source)) {
-            List<Path> candidates = List.of(
-                runDir.resolve("autobuildfarm-debug.log"),
-                runDir.resolve("logs").resolve("autobuild-debug.log"),
-                runDir.resolve("logs").resolve("autobuildfarm-debug.log"),
-                runDir.resolve("autobuild-debug.log")
-            );
-            logPath = candidates.stream().filter(Files::isRegularFile).findFirst().orElse(null);
-            if (logPath == null) {
-                throw new McpException(McpProtocol.ERR_INVALID_PARAMS,
-                    "Không tìm thấy log autobuild trong: " + candidates);
-            }
-        } else {
-            throw new McpException(McpProtocol.ERR_INVALID_PARAMS,
-                "Tham số 'source' không hợp lệ: '" + source + "'. Hỗ trợ: 'latest', 'autobuild'.");
-        }
+        Path logPath = resolveLogPath(runDir, source);
 
         try {
             String tail = readTailUtf8(logPath, MAX_LOG_TAIL_BYTES);
             String[] rawLines = tail.split("\\r?\\n");
             Deque<String> kept = new ArrayDeque<>(maxLines);
             int skippedSpam = 0;
+            boolean timedOut = false;
+            long startNanos = System.nanoTime();
 
             for (String line : rawLines) {
                 if (isLogSpam(line)) {
                     skippedSpam++;
                     continue;
                 }
-                if (filterPattern != null && !filterPattern.matcher(line).find()) {
-                    continue;
+                if (filterPattern != null) {
+                    if (System.nanoTime() - startNanos > MAX_LOG_REGEX_NANOS) {
+                        timedOut = true;
+                        break;
+                    }
+                    if (!filterPattern.matcher(line).find()) {
+                        continue;
+                    }
                 }
                 if (kept.size() >= maxLines) {
                     kept.pollFirst();
@@ -292,10 +352,71 @@ public class McpDebugService {
             res.addProperty("path", logPath.toAbsolutePath().toString());
             res.addProperty("lineCount", kept.size());
             res.addProperty("skippedSpam", skippedSpam);
+            if (timedOut) {
+                res.addProperty("filterTimedOut", true);
+            }
             res.addProperty("content", String.join("\n", kept));
             return res;
         } catch (IOException e) {
             throw new McpException(McpProtocol.ERR_INTERNAL, "Không thể đọc file log: " + e.getMessage());
+        }
+    }
+
+    private static Path resolveLogPath(Path runDir, String source) {
+        return switch (source) {
+            case "latest" -> {
+                Path p = runDir.resolve("logs").resolve("latest.log");
+                if (!Files.isRegularFile(p)) {
+                    throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Không tìm thấy file log: " + p.toAbsolutePath());
+                }
+                yield p;
+            }
+            case "launcher" -> {
+                Path p = runDir.resolve("logs").resolve("launcher_log.txt");
+                if (!Files.isRegularFile(p)) {
+                    throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Không tìm thấy launcher log: " + p.toAbsolutePath());
+                }
+                yield p;
+            }
+            case "crash" -> {
+                Path crashDir = runDir.resolve("crash-reports");
+                if (!Files.isDirectory(crashDir)) {
+                    throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Không tìm thấy thư mục crash-reports: " + crashDir.toAbsolutePath());
+                }
+                try (Stream<Path> stream = Files.list(crashDir)) {
+                    yield stream
+                        .filter(p -> Files.isRegularFile(p) && p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".txt"))
+                        .max(Comparator.comparingLong(McpDebugService::safeLastModifiedMillis))
+                        .orElseThrow(() -> new McpException(McpProtocol.ERR_INVALID_PARAMS,
+                            "Không có file crash report (.txt) nào trong: " + crashDir.toAbsolutePath()));
+                } catch (IOException e) {
+                    throw new McpException(McpProtocol.ERR_INTERNAL, "Lỗi quét thư mục crash-reports: " + e.getMessage());
+                }
+            }
+            case "autobuild" -> {
+                List<Path> candidates = List.of(
+                    runDir.resolve("autobuildfarm-debug.log"),
+                    runDir.resolve("logs").resolve("autobuild-debug.log"),
+                    runDir.resolve("logs").resolve("autobuildfarm-debug.log"),
+                    runDir.resolve("autobuild-debug.log")
+                );
+                Path found = candidates.stream().filter(Files::isRegularFile).findFirst().orElse(null);
+                if (found == null) {
+                    throw new McpException(McpProtocol.ERR_INVALID_PARAMS,
+                        "Không tìm thấy log autobuild trong: " + candidates);
+                }
+                yield found;
+            }
+            default -> throw new McpException(McpProtocol.ERR_INVALID_PARAMS,
+                "Tham số 'source' không hợp lệ: '" + source + "'. Hỗ trợ: 'latest', 'autobuild', 'launcher', 'crash'.");
+        };
+    }
+
+    private static long safeLastModifiedMillis(Path p) {
+        try {
+            return Files.getLastModifiedTime(p).toMillis();
+        } catch (IOException e) {
+            return 0L;
         }
     }
 
@@ -314,7 +435,6 @@ public class McpDebugService {
             byte[] buf = new byte[toRead];
             raf.readFully(buf);
             String text = new String(buf, StandardCharsets.UTF_8);
-            // If we started mid-file, drop the first potentially truncated line
             if (start > 0) {
                 int nl = text.indexOf('\n');
                 if (nl >= 0 && nl + 1 < text.length()) {
@@ -327,7 +447,7 @@ public class McpDebugService {
 
     /**
      * 3a. get_gui_state()
-     * Returns current Screen info, window/scaled dimensions, and clickable widgets.
+     * Lists vanilla ClickableWidgets; custom-drawn GUIs using their own HitboxRegistry return widgets: [].
      */
     public static JsonObject getGuiState(MinecraftClient mc) {
         Window window = mc.getWindow();
@@ -401,7 +521,6 @@ public class McpDebugService {
 
     /**
      * 3b. click_gui(x, y, button=0)
-     * Sends cursor move + mouse press/release in scaled GUI coordinates on the Render thread.
      */
     public static JsonObject clickGui(MinecraftClient mc, JsonObject params) {
         Screen screen = mc.currentScreen;
@@ -412,8 +531,7 @@ public class McpDebugService {
             throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Thiếu tham số 'x' hoặc 'y'.");
         }
 
-        double scaledX;
-        double scaledY;
+        double scaledX, scaledY;
         try {
             scaledX = params.get("x").getAsDouble();
             scaledY = params.get("y").getAsDouble();
@@ -437,10 +555,8 @@ public class McpDebugService {
         }
 
         Window window = mc.getWindow();
-        int scaledW = Math.max(1, window.getScaledWidth());
-        int scaledH = Math.max(1, window.getScaledHeight());
-        double rawX = scaledX * window.getWidth() / (double) scaledW;
-        double rawY = scaledY * window.getHeight() / (double) scaledH;
+        double rawX = scaledX * window.getWidth() / (double) Math.max(1, window.getScaledWidth());
+        double rawY = scaledY * window.getHeight() / (double) Math.max(1, window.getScaledHeight());
         long handle = window.getHandle();
 
         MouseInvoker mouseInvoker = (MouseInvoker) mc.mouse;
@@ -460,23 +576,132 @@ public class McpDebugService {
     }
 
     /**
-     * 3c. press_key(key)
-     * Presses and releases a named key via Minecraft's native Keyboard.onKey pipeline.
+     * scroll_gui(x, y, verticalAmount, horizontalAmount=0)
      */
-    public static JsonObject pressKey(MinecraftClient mc, JsonObject params) {
+    public static JsonObject scrollGui(MinecraftClient mc, JsonObject params) {
+        Screen screen = mc.currentScreen;
+        if (screen == null) {
+            throw new McpException(McpProtocol.ERR_NO_OPEN_SCREEN, "Hiện tại không có màn hình GUI nào đang mở.");
+        }
+        if (params == null || !params.has("x") || !params.has("y") || !params.has("verticalAmount")) {
+            throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Thiếu tham số 'x', 'y' hoặc 'verticalAmount'.");
+        }
+
+        double scaledX, scaledY, verticalAmount, horizontalAmount = 0.0;
+        try {
+            scaledX = params.get("x").getAsDouble();
+            scaledY = params.get("y").getAsDouble();
+            verticalAmount = params.get("verticalAmount").getAsDouble();
+            if (params.has("horizontalAmount")) {
+                horizontalAmount = params.get("horizontalAmount").getAsDouble();
+            }
+        } catch (Exception e) {
+            throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Tham số cuộn GUI phải là số.");
+        }
+        if (!Double.isFinite(scaledX) || !Double.isFinite(scaledY)
+            || !Double.isFinite(verticalAmount) || !Double.isFinite(horizontalAmount)) {
+            throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Giá trị tọa độ/cuộn không hợp lệ.");
+        }
+
+        Window window = mc.getWindow();
+        double rawX = scaledX * window.getWidth() / (double) Math.max(1, window.getScaledWidth());
+        double rawY = scaledY * window.getHeight() / (double) Math.max(1, window.getScaledHeight());
+        long handle = window.getHandle();
+
+        MouseInvoker mouseInvoker = (MouseInvoker) mc.mouse;
+        mouseInvoker.mcpmc$onCursorPos(handle, rawX, rawY);
+        mouseInvoker.mcpmc$onMouseScroll(handle, horizontalAmount, verticalAmount);
+
+        JsonObject res = new JsonObject();
+        res.addProperty("scrolled", true);
+        res.addProperty("screenClass", screen.getClass().getSimpleName());
+        res.addProperty("x", scaledX);
+        res.addProperty("y", scaledY);
+        res.addProperty("verticalAmount", verticalAmount);
+        res.addProperty("horizontalAmount", horizontalAmount);
+        return res;
+    }
+
+    /**
+     * type_text(text)
+     * Dispatches Unicode characters to the focused widget on the open Screen via Keyboard.onChar.
+     */
+    public static JsonObject typeText(MinecraftClient mc, JsonObject params) {
+        Screen screen = mc.currentScreen;
+        if (screen == null) {
+            throw new McpException(McpProtocol.ERR_NO_OPEN_SCREEN, "Hiện tại không có màn hình GUI nào đang mở.");
+        }
+        if (params == null || !params.has("text") || params.get("text").isJsonNull()) {
+            throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Thiếu tham số 'text'.");
+        }
+
+        String text = params.get("text").getAsString();
+        if (text.isEmpty() || text.length() > MAX_TYPE_TEXT_LENGTH) {
+            throw new McpException(McpProtocol.ERR_INVALID_PARAMS,
+                "Độ dài 'text' phải từ 1 đến " + MAX_TYPE_TEXT_LENGTH + " ký tự.");
+        }
+
+        long handle = mc.getWindow().getHandle();
+        KeyboardInvoker keyboardInvoker = (KeyboardInvoker) mc.keyboard;
+        int sent = 0;
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            keyboardInvoker.mcpmc$onChar(handle, new CharInput(cp, 0));
+            sent++;
+        }
+
+        JsonObject res = new JsonObject();
+        res.addProperty("typed", true);
+        res.addProperty("length", sent);
+        res.addProperty("screenClass", screen.getClass().getSimpleName());
+        return res;
+    }
+
+    /**
+     * 3c. press_key(key, modifiers=[], holdTicks=0)
+     * Supports immediate tap (holdTicks=0) or tick-timed hold (holdTicks 1..40) via Keyboard.onKey.
+     */
+    public static void pressKey(
+        MinecraftClient mc,
+        WebSocket conn,
+        String reqId,
+        JsonObject params,
+        CompletableFuture<String> future
+    ) {
         if (params == null || !params.has("key") || params.get("key").isJsonNull()) {
-            throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Thiếu tham số 'key'.");
+            future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INVALID_PARAMS, "Thiếu tham số 'key'."));
+            return;
         }
 
         String rawKey = params.get("key").getAsString().trim();
         if (rawKey.isEmpty()) {
-            throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Tên phím 'key' không được để trống.");
+            future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INVALID_PARAMS, "Tên phím 'key' không được để trống."));
+            return;
         }
 
         String normKey = rawKey.toUpperCase(Locale.ROOT);
         Integer keyCode = KEY_MAP.get(normKey);
         if (keyCode == null) {
-            throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Tên phím không được hỗ trợ: '" + rawKey + "'.");
+            future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INVALID_PARAMS, "Tên phím không được hỗ trợ: '" + rawKey + "'."));
+            return;
+        }
+
+        int modifiers = parseModifiers(params);
+
+        int holdTicks = 0;
+        if (params.has("holdTicks")) {
+            try {
+                holdTicks = params.get("holdTicks").getAsInt();
+            } catch (Exception e) {
+                future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INVALID_PARAMS, "Tham số 'holdTicks' phải là số nguyên."));
+                return;
+            }
+        }
+        if (holdTicks < 0 || holdTicks > MAX_HOLD_TICKS) {
+            future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INVALID_PARAMS,
+                "Tham số 'holdTicks' phải trong khoảng 0.." + MAX_HOLD_TICKS + "."));
+            return;
         }
 
         int scancode = 0;
@@ -486,22 +711,57 @@ public class McpDebugService {
         } catch (Throwable ignored) {}
 
         long handle = mc.getWindow().getHandle();
-        KeyInput keyInput = new KeyInput(keyCode, scancode, 0);
+        KeyInput keyInput = new KeyInput(keyCode, scancode, modifiers);
         KeyboardInvoker keyboardInvoker = (KeyboardInvoker) mc.keyboard;
-        keyboardInvoker.mcpmc$onKey(handle, GLFW.GLFW_PRESS, keyInput);
-        keyboardInvoker.mcpmc$onKey(handle, GLFW.GLFW_RELEASE, keyInput);
 
-        JsonObject res = new JsonObject();
-        res.addProperty("pressed", true);
-        res.addProperty("key", normKey);
-        res.addProperty("keyCode", keyCode);
-        res.addProperty("screenClass", mc.currentScreen != null ? mc.currentScreen.getClass().getSimpleName() : "NONE");
-        return res;
+        keyboardInvoker.mcpmc$onKey(handle, GLFW.GLFW_PRESS, keyInput);
+
+        if (holdTicks == 0) {
+            keyboardInvoker.mcpmc$onKey(handle, GLFW.GLFW_RELEASE, keyInput);
+            JsonObject res = new JsonObject();
+            res.addProperty("pressed", true);
+            res.addProperty("key", normKey);
+            res.addProperty("keyCode", keyCode);
+            res.addProperty("modifiers", modifiers);
+            res.addProperty("holdTicks", 0);
+            res.addProperty("screenClass", mc.currentScreen != null ? mc.currentScreen.getClass().getSimpleName() : "NONE");
+            future.complete(McpProtocol.success(reqId, res));
+        } else {
+            McpTickController.startKeyHold(mc, conn, reqId, normKey, keyCode, modifiers, holdTicks, keyInput, future);
+        }
+    }
+
+    private static int parseModifiers(JsonObject params) {
+        if (params == null || !params.has("modifiers") || params.get("modifiers").isJsonNull()) {
+            return 0;
+        }
+        int mask = 0;
+        JsonElement el = params.get("modifiers");
+        if (el.isJsonArray()) {
+            for (JsonElement item : el.getAsJsonArray()) {
+                if (item.isJsonNull()) continue;
+                String name = item.getAsString().trim().toLowerCase(Locale.ROOT);
+                switch (name) {
+                    case "shift" -> mask |= GLFW.GLFW_MOD_SHIFT;
+                    case "ctrl", "control" -> mask |= GLFW.GLFW_MOD_CONTROL;
+                    case "alt" -> mask |= GLFW.GLFW_MOD_ALT;
+                    default -> throw new McpException(McpProtocol.ERR_INVALID_PARAMS,
+                        "Modifier không hợp lệ: '" + name + "'. Hỗ trợ: 'shift', 'ctrl', 'alt'.");
+                }
+            }
+        } else if (el.isJsonObject()) {
+            JsonObject obj = el.getAsJsonObject();
+            if (obj.has("shift") && obj.get("shift").getAsBoolean()) mask |= GLFW.GLFW_MOD_SHIFT;
+            if (obj.has("ctrl") && obj.get("ctrl").getAsBoolean()) mask |= GLFW.GLFW_MOD_CONTROL;
+            if (obj.has("control") && obj.get("control").getAsBoolean()) mask |= GLFW.GLFW_MOD_CONTROL;
+            if (obj.has("alt") && obj.get("alt").getAsBoolean()) mask |= GLFW.GLFW_MOD_ALT;
+        }
+        return mask;
     }
 
     /**
-     * 4. get_region_blocks(x1, y1, z1, x2, y2, z2)
-     * Scans a region up to 16x16x16 and returns compact JSON of non-air blocks with key properties.
+     * 4. get_region_blocks(x1, y1, z1, x2, y2, z2, filter="", maxBlocks=512)
+     * Scans up to 16x16x16, omits minecraft: prefix for compact JSON, supports regex filter & maxBlocks cap.
      */
     public static JsonObject getRegionBlocks(MinecraftClient mc, JsonObject params) {
         if (mc.player == null || mc.world == null) {
@@ -524,6 +784,33 @@ public class McpDebugService {
             throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Tọa độ vùng phải là số nguyên.");
         }
 
+        int maxBlocks = DEFAULT_MAX_BLOCKS;
+        if (params.has("maxBlocks")) {
+            try {
+                maxBlocks = params.get("maxBlocks").getAsInt();
+            } catch (Exception e) {
+                throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Tham số 'maxBlocks' phải là số nguyên.");
+            }
+        }
+        maxBlocks = Math.max(1, Math.min(maxBlocks, MAX_REGION_BLOCKS));
+
+        String filterStr = "";
+        if (params.has("filter") && !params.get("filter").isJsonNull()) {
+            filterStr = params.get("filter").getAsString().trim();
+        }
+        if (filterStr.length() > MAX_REGEX_LENGTH) {
+            throw new McpException(McpProtocol.ERR_INVALID_PARAMS,
+                "Filter quá dài (tối đa " + MAX_REGEX_LENGTH + " ký tự).");
+        }
+        Pattern filterPattern = null;
+        if (!filterStr.isEmpty()) {
+            try {
+                filterPattern = Pattern.compile(filterStr, Pattern.CASE_INSENSITIVE);
+            } catch (PatternSyntaxException e) {
+                throw new McpException(McpProtocol.ERR_INVALID_PARAMS, "Regex filter không hợp lệ: " + e.getMessage());
+            }
+        }
+
         int minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
         int minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
         int minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
@@ -539,8 +826,10 @@ public class McpDebugService {
 
         JsonArray blocks = new JsonArray();
         int unloaded = 0;
+        boolean truncated = false;
         BlockPos.Mutable mutable = new BlockPos.Mutable();
 
+        outer:
         for (int y = minY; y <= maxY; y++) {
             for (int z = minZ; z <= maxZ; z++) {
                 for (int x = minX; x <= maxX; x++) {
@@ -552,11 +841,25 @@ public class McpDebugService {
                     BlockState state = mc.world.getBlockState(mutable);
                     if (state.isAir()) continue;
 
+                    String fullId = Registries.BLOCK.getId(state.getBlock()).toString();
+                    String shortId = fullId.startsWith("minecraft:") ? fullId.substring("minecraft:".length()) : fullId;
+
+                    if (filterPattern != null
+                        && !filterPattern.matcher(shortId).find()
+                        && !filterPattern.matcher(fullId).find()) {
+                        continue;
+                    }
+
+                    if (blocks.size() >= maxBlocks) {
+                        truncated = true;
+                        break outer;
+                    }
+
                     JsonObject b = new JsonObject();
                     b.addProperty("x", x);
                     b.addProperty("y", y);
                     b.addProperty("z", z);
-                    b.addProperty("id", Registries.BLOCK.getId(state.getBlock()).toString());
+                    b.addProperty("id", shortId);
 
                     JsonObject props = new JsonObject();
                     for (Property<?> prop : state.getProperties()) {
@@ -569,7 +872,6 @@ public class McpDebugService {
                             }
                         }
                     }
-                    // Fallback fluidLevel for waterlogged/fluid blocks without explicit "level" property
                     if (!props.has("fluidLevel")) {
                         FluidState fs = state.getFluidState();
                         if (fs != null && !fs.isEmpty()) {
@@ -589,6 +891,9 @@ public class McpDebugService {
         res.add("max", intTriple(maxX, maxY, maxZ));
         res.add("size", intTriple(sizeX, sizeY, sizeZ));
         res.addProperty("count", blocks.size());
+        if (truncated) {
+            res.addProperty("truncated", true);
+        }
         if (unloaded > 0) {
             res.addProperty("unloaded", unloaded);
         }

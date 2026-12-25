@@ -50,6 +50,7 @@ public class McpTelemetryService {
         JsonObject rotation = new JsonObject();
         rotation.addProperty("yaw", round2(player.getYaw()));
         rotation.addProperty("pitch", round2(player.getPitch()));
+        rotation.addProperty("headYaw", round2(player.getHeadYaw()));
         rotation.addProperty("facing", player.getHorizontalFacing().asString().toUpperCase(Locale.ROOT));
         status.add("rotation", rotation);
 
@@ -76,6 +77,10 @@ public class McpTelemetryService {
 
         // Environment & Client Context
         status.addProperty("dimension", mc.world.getRegistryKey().getValue().toString());
+        status.addProperty("gameMode", mc.interactionManager != null && mc.interactionManager.getCurrentGameMode() != null
+            ? mc.interactionManager.getCurrentGameMode().asString()
+            : "unknown");
+        status.addProperty("selectedHotbarSlot", player.getInventory().getSelectedSlot());
         status.addProperty("fps", mc.getCurrentFps());
         status.addProperty("currentScreen", mc.currentScreen != null ? mc.currentScreen.getClass().getSimpleName() : "NONE");
         status.add("mainHandItem", formatItemStack(player.getMainHandStack()));

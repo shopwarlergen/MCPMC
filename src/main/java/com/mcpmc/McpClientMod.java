@@ -24,6 +24,7 @@ public class McpClientMod implements ClientModInitializer {
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
             LOG.info("[MCPMC] Client đang dừng, giải phóng WebSocket Server...");
             McpTickController.onClientStopping(client);
+            McpDebugService.shutdown();
             McpBridgeServer.stopServer();
         });
 

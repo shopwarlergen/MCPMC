@@ -52,13 +52,16 @@ tasks {
         archiveFileName.set("mcpmc.jar")
     }
 
-    val copyToModrinth = register<Copy>("copyToModrinth") {
-        from(remapJar)
-        into("D:/ModrinthApp/profiles/1.21.11/mods")
-    }
-
-    build {
-        finalizedBy(copyToModrinth)
+    val modrinthModsDir = (project.findProperty("modrinthModsDir") as String?)
+        ?: System.getenv("MODRINTH_MODS_DIR")
+    if (!modrinthModsDir.isNullOrBlank()) {
+        val copyToModrinth = register<Copy>("copyToModrinth") {
+            from(remapJar)
+            into(modrinthModsDir)
+        }
+        build {
+            finalizedBy(copyToModrinth)
+        }
     }
 
     java {

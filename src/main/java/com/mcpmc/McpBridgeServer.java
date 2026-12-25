@@ -81,7 +81,7 @@ public class McpBridgeServer extends WebSocketServer {
     @Override
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
         LOG.info("[MCP-Bridge] AI Agent MCP Client đã đóng kết nối (mã: {}, lý do: {})", code, reason);
-        McpTickController.releaseMovementIfOwned(conn);
+        McpTickController.releaseIfOwned(conn);
     }
 
     @Override
@@ -130,37 +130,45 @@ public class McpBridgeServer extends WebSocketServer {
         long timeoutMs = computeTimeoutMs(finalMethod, finalParams);
         boolean requiresWorld = methodRequiresWorld(finalMethod);
 
-        mc.execute(() -> {
-            try {
-                if (requiresWorld && (mc.player == null || mc.world == null)) {
-                    future.complete(McpProtocol.error(finalId, McpProtocol.ERR_NOT_IN_WORLD, "Người chơi chưa tham gia thế giới hoặc server."));
-                    return;
+        // Run get_logs entirely off the Render thread to avoid FPS hitching or main-thread timeouts
+        if ("get_logs".equals(finalMethod)) {
+            McpDebugService.getLogsAsync(mc.runDirectory != null ? mc.runDirectory.toPath() : null, finalId, finalParams, future);
+        } else {
+            mc.execute(() -> {
+                try {
+                    if (requiresWorld && (mc.player == null || mc.world == null)) {
+                        future.complete(McpProtocol.error(finalId, McpProtocol.ERR_NOT_IN_WORLD, "Người chơi chưa tham gia thế giới hoặc server."));
+                        return;
+                    }
+                    if (handleAsync(mc, conn, finalId, finalMethod, finalParams, future)) {
+                        return;
+                    }
+                    JsonObject result = dispatch(mc, finalMethod, finalParams);
+                    future.complete(McpProtocol.success(finalId, result));
+                } catch (McpException me) {
+                    future.complete(McpProtocol.error(finalId, me.getCode(), me.getMessage()));
+                } catch (Throwable t) {
+                    LOG.error("[MCP-Bridge] Lỗi thực thi lệnh {}: ", finalMethod, t);
+                    future.complete(McpProtocol.error(finalId, McpProtocol.ERR_INTERNAL, "Lỗi nội bộ phát sinh: " + t.getMessage()));
                 }
-                if (handleAsync(mc, conn, finalId, finalMethod, finalParams, future)) {
-                    return;
-                }
-                JsonObject result = dispatch(mc, finalMethod, finalParams);
-                future.complete(McpProtocol.success(finalId, result));
-            } catch (McpException me) {
-                future.complete(McpProtocol.error(finalId, me.getCode(), me.getMessage()));
-            } catch (Throwable t) {
-                LOG.error("[MCP-Bridge] Lỗi thực thi lệnh {}: ", finalMethod, t);
-                future.complete(McpProtocol.error(finalId, McpProtocol.ERR_INTERNAL, "Lỗi nội bộ phát sinh: " + t.getMessage()));
-            }
-        });
+            });
+        }
 
-        // Hard timeout limit (5000ms default, dynamic for wait_ticks / set_movement)
+        // Hard timeout limit (5000ms default, 8000ms for screenshot, dynamic for hold/wait/attack)
         final long effectiveTimeout = timeoutMs;
         future.orTimeout(effectiveTimeout, TimeUnit.MILLISECONDS)
             .whenComplete((responseStr, throwable) -> {
                 try {
+                    if (!conn.isOpen()) {
+                        return;
+                    }
                     if (throwable instanceof TimeoutException) {
                         conn.send(McpProtocol.error(finalId, McpProtocol.ERR_MAIN_THREAD_TIMEOUT,
                             "Luồng chính Minecraft không phản hồi trong " + effectiveTimeout + "ms."));
                     } else if (throwable != null) {
                         conn.send(McpProtocol.error(finalId, McpProtocol.ERR_INTERNAL,
                             "Lỗi timeout/thực thi: " + throwable.getMessage()));
-                    } else if (responseStr != null && conn.isOpen()) {
+                    } else if (responseStr != null) {
                         conn.send(responseStr);
                     }
                 } catch (Exception sendEx) {
@@ -171,12 +179,16 @@ public class McpBridgeServer extends WebSocketServer {
 
     private static boolean methodRequiresWorld(String method) {
         return switch (method) {
-            case "take_screenshot", "get_logs", "get_gui_state", "click_gui", "press_key", "wait_ticks" -> false;
+            case "take_screenshot", "get_logs", "get_gui_state", "click_gui",
+                 "scroll_gui", "type_text", "press_key", "wait_ticks" -> false;
             default -> true;
         };
     }
 
     private static long computeTimeoutMs(String method, JsonObject params) {
+        if ("take_screenshot".equals(method)) {
+            return 8000L;
+        }
         if ("set_movement".equals(method)) {
             int durationMs = 500;
             if (params != null && params.has("durationMs")) {
@@ -186,6 +198,24 @@ public class McpBridgeServer extends WebSocketServer {
             }
             return durationMs + 5000L;
         }
+        if ("press_key".equals(method)) {
+            int holdTicks = 0;
+            if (params != null && params.has("holdTicks")) {
+                try {
+                    holdTicks = Math.max(0, Math.min(params.get("holdTicks").getAsInt(), 40));
+                } catch (Exception ignored) {}
+            }
+            return Math.min(15000L, Math.max(5000L, holdTicks * 100L + 5000L));
+        }
+        if ("attack_block".equals(method)) {
+            int durationTicks = 1;
+            if (params != null && params.has("durationTicks")) {
+                try {
+                    durationTicks = Math.max(1, Math.min(params.get("durationTicks").getAsInt(), 200));
+                } catch (Exception ignored) {}
+            }
+            return Math.min(30000L, Math.max(5000L, durationTicks * 100L + 5000L));
+        }
         if ("wait_ticks".equals(method)) {
             int count = 20;
             if (params != null && params.has("count")) {
@@ -193,7 +223,6 @@ public class McpBridgeServer extends WebSocketServer {
                     count = Math.max(1, Math.min(params.get("count").getAsInt(), 400));
                 } catch (Exception ignored) {}
             }
-            // Allow up to 100ms/tick (background 10 FPS) plus 5s safety margin, capped at 45s
             return Math.min(45000L, Math.max(5000L, count * 100L + 5000L));
         }
         return 5000L;
@@ -210,6 +239,14 @@ public class McpBridgeServer extends WebSocketServer {
         return switch (method) {
             case "take_screenshot" -> {
                 McpDebugService.takeScreenshot(mc, reqId, params, future);
+                yield true;
+            }
+            case "press_key" -> {
+                McpDebugService.pressKey(mc, conn, reqId, params, future);
+                yield true;
+            }
+            case "attack_block" -> {
+                McpTickController.startAttackBlock(mc, conn, reqId, params, future);
                 yield true;
             }
             case "set_movement" -> {
@@ -251,11 +288,12 @@ public class McpBridgeServer extends WebSocketServer {
             case "close_current_screen" -> McpActionExecutor.closeCurrentScreen(mc);
             case "look_at" -> McpActionExecutor.lookAt(mc, params);
             case "interact_block" -> McpActionExecutor.interactBlock(mc, params);
-            // New debug, GUI, log, and region inspection tools
-            case "get_logs" -> McpDebugService.getLogs(mc, params);
+            case "use_item" -> McpActionExecutor.useItem(mc, params);
+            // Debug, GUI, log, and region inspection tools
             case "get_gui_state" -> McpDebugService.getGuiState(mc);
             case "click_gui" -> McpDebugService.clickGui(mc, params);
-            case "press_key" -> McpDebugService.pressKey(mc, params);
+            case "scroll_gui" -> McpDebugService.scrollGui(mc, params);
+            case "type_text" -> McpDebugService.typeText(mc, params);
             case "get_region_blocks" -> McpDebugService.getRegionBlocks(mc, params);
             default -> throw new McpException(McpProtocol.ERR_UNKNOWN_METHOD, "Phương thức không được hỗ trợ: " + method);
         };

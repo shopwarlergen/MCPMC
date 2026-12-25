@@ -2,25 +2,37 @@ package com.mcpmc;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.mcpmc.mixin.KeyboardInvoker;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.input.KeyInput;
 import net.minecraft.client.option.KeyBinding;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
 import org.java_websocket.WebSocket;
+import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.*;
 
 /**
- * Manages client tick counter, wait_ticks futures, and time-bounded set_movement key holds.
- * All KeyBinding mutations and tick callbacks run strictly on the Render/Client thread.
+ * Manages client tick counter, wait_ticks futures, time-bounded set_movement key holds,
+ * press_key holdTicks releases, and multi-tick attack_block progress.
+ * All KeyBinding, input, and world mutations run strictly on the Render/Client thread.
  */
 public class McpTickController {
     private static final int MAX_WAIT_TICKS = 400;
     private static final int MAX_MOVEMENT_MS = 5000;
+    private static final int MAX_HOLD_TICKS = 40;
+    private static final int MAX_ATTACK_TICKS = 200;
 
     private static long tickCounter = 0L;
     private static final List<TickWaiter> WAITERS = new ArrayList<>();
+    private static final List<ActiveKeyHold> KEY_HOLDS = new ArrayList<>();
     private static ActiveMovement activeMovement = null;
+    private static ActiveBlockBreak activeBlockBreak = null;
 
     private static final ScheduledExecutorService RELEASE_TIMER =
         Executors.newSingleThreadScheduledExecutor(r -> {
@@ -71,6 +83,68 @@ public class McpTickController {
         }
     }
 
+    private static final class ActiveKeyHold {
+        final WebSocket owner;
+        final String reqId;
+        final String keyName;
+        final int keyCode;
+        final int modifiers;
+        final int holdTicks;
+        final KeyInput keyInput;
+        final long releaseAtTick;
+        final CompletableFuture<String> future;
+        boolean released = false;
+
+        ActiveKeyHold(
+            WebSocket owner,
+            String reqId,
+            String keyName,
+            int keyCode,
+            int modifiers,
+            int holdTicks,
+            KeyInput keyInput,
+            long releaseAtTick,
+            CompletableFuture<String> future
+        ) {
+            this.owner = owner;
+            this.reqId = reqId;
+            this.keyName = keyName;
+            this.keyCode = keyCode;
+            this.modifiers = modifiers;
+            this.holdTicks = holdTicks;
+            this.keyInput = keyInput;
+            this.releaseAtTick = releaseAtTick;
+            this.future = future;
+        }
+    }
+
+    private static final class ActiveBlockBreak {
+        final WebSocket owner;
+        final String reqId;
+        final BlockPos pos;
+        final Direction face;
+        final int totalTicks;
+        int elapsedTicks = 1;
+        final CompletableFuture<String> future;
+        boolean finished = false;
+
+        ActiveBlockBreak(
+            WebSocket owner,
+            String reqId,
+            BlockPos pos,
+            Direction face,
+            int totalTicks,
+            CompletableFuture<String> future
+        ) {
+            this.owner = owner;
+            this.reqId = reqId;
+            this.pos = pos;
+            this.face = face;
+            this.totalTicks = totalTicks;
+            this.future = future;
+        }
+    }
+
     public static long getTickCounter() {
         return tickCounter;
     }
@@ -79,21 +153,57 @@ public class McpTickController {
     public static void onEndClientTick(MinecraftClient mc) {
         tickCounter++;
 
-        // Complete movement if deadline reached
+        // 1. Movement session check
         if (activeMovement != null && !activeMovement.finished) {
             if (mc.player == null || mc.world == null) {
                 finishMovement(mc, "WORLD_LEFT");
+            } else if (mc.currentScreen != null) {
+                finishMovement(mc, "SCREEN_OPENED");
             } else if (System.nanoTime() >= activeMovement.deadlineNanos) {
                 finishMovement(mc, "COMPLETED");
             } else {
-                // Keep keys asserted for the requested duration
                 for (KeyBinding key : activeMovement.pressedKeys) {
                     key.setPressed(true);
                 }
             }
         }
 
-        // Complete any tick waiters that have reached their target tick
+        // 2. Held key releases
+        if (!KEY_HOLDS.isEmpty()) {
+            for (int i = KEY_HOLDS.size() - 1; i >= 0; i--) {
+                ActiveKeyHold hold = KEY_HOLDS.get(i);
+                if (hold.released || tickCounter >= hold.releaseAtTick) {
+                    KEY_HOLDS.remove(i);
+                    releaseKeyHold(mc, hold, "COMPLETED");
+                }
+            }
+        }
+
+        // 3. Multi-tick block breaking
+        if (activeBlockBreak != null && !activeBlockBreak.finished) {
+            ActiveBlockBreak brk = activeBlockBreak;
+            if (mc.player == null || mc.world == null || mc.interactionManager == null) {
+                finishBlockBreak(mc, "WORLD_LEFT", false);
+            } else if (mc.currentScreen != null) {
+                finishBlockBreak(mc, "SCREEN_OPENED", false);
+            } else if (mc.world.getBlockState(brk.pos).isAir()) {
+                finishBlockBreak(mc, "BROKEN", true);
+            } else if (mc.player.getEyePos().distanceTo(Vec3d.ofCenter(brk.pos)) > 4.5) {
+                finishBlockBreak(mc, "OUT_OF_RANGE", false);
+            } else if (brk.elapsedTicks >= brk.totalTicks) {
+                finishBlockBreak(mc, "COMPLETED", mc.world.getBlockState(brk.pos).isAir());
+            } else {
+                mc.interactionManager.updateBlockBreakingProgress(brk.pos, brk.face);
+                brk.elapsedTicks++;
+                if (mc.world.getBlockState(brk.pos).isAir()) {
+                    finishBlockBreak(mc, "BROKEN", true);
+                } else if (brk.elapsedTicks >= brk.totalTicks) {
+                    finishBlockBreak(mc, "COMPLETED", false);
+                }
+            }
+        }
+
+        // 4. Tick waiters
         if (!WAITERS.isEmpty()) {
             List<TickWaiter> ready = null;
             for (int i = WAITERS.size() - 1; i >= 0; i--) {
@@ -124,6 +234,114 @@ public class McpTickController {
     }
 
     /** Must be called on Render thread. */
+    public static void startKeyHold(
+        MinecraftClient mc,
+        WebSocket owner,
+        String reqId,
+        String keyName,
+        int keyCode,
+        int modifiers,
+        int holdTicks,
+        KeyInput keyInput,
+        CompletableFuture<String> future
+    ) {
+        int clamped = Math.max(1, Math.min(holdTicks, MAX_HOLD_TICKS));
+        ActiveKeyHold hold = new ActiveKeyHold(
+            owner, reqId, keyName, keyCode, modifiers, clamped, keyInput, tickCounter + clamped, future
+        );
+        KEY_HOLDS.add(hold);
+    }
+
+    /** Must be called on Render thread. */
+    public static void startAttackBlock(
+        MinecraftClient mc,
+        WebSocket owner,
+        String reqId,
+        JsonObject params,
+        CompletableFuture<String> future
+    ) {
+        if (mc.player == null || mc.world == null || mc.interactionManager == null) {
+            future.complete(McpProtocol.error(reqId, McpProtocol.ERR_NOT_IN_WORLD, "Người chơi chưa tham gia thế giới."));
+            return;
+        }
+        if (params == null || !params.has("x") || !params.has("y") || !params.has("z")) {
+            future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INVALID_PARAMS, "Thiếu tham số tọa độ 'x', 'y' hoặc 'z'."));
+            return;
+        }
+
+        int x, y, z;
+        int durationTicks = 1;
+        try {
+            x = params.get("x").getAsInt();
+            y = params.get("y").getAsInt();
+            z = params.get("z").getAsInt();
+            if (params.has("durationTicks")) {
+                durationTicks = params.get("durationTicks").getAsInt();
+            }
+        } catch (Exception e) {
+            future.complete(McpProtocol.error(reqId, McpProtocol.ERR_INVALID_PARAMS, "Tọa độ và 'durationTicks' phải là số nguyên."));
+            return;
+        }
+        durationTicks = Math.max(1, Math.min(durationTicks, MAX_ATTACK_TICKS));
+
+        BlockPos pos = new BlockPos(x, y, z);
+        Vec3d eyePos = mc.player.getEyePos();
+        Vec3d center = Vec3d.ofCenter(pos);
+        double dist = eyePos.distanceTo(center);
+        if (dist > 4.5) {
+            future.complete(McpProtocol.error(reqId, McpProtocol.ERR_OUT_OF_RANGE,
+                "Khoảng cách tới khối (" + Math.round(dist * 10.0) / 10.0 + "m) vượt quá tầm với cho phép 4.5 block."));
+            return;
+        }
+
+        Direction face = null;
+        if (params.has("direction") && !params.get("direction").isJsonNull()) {
+            try {
+                face = Direction.valueOf(params.get("direction").getAsString().toUpperCase(Locale.ROOT));
+            } catch (Exception ignored) {}
+        }
+        if (face == null) {
+            face = Direction.getFacing(eyePos.x - center.x, eyePos.y - center.y, eyePos.z - center.z);
+        }
+
+        // Aim player gaze & headYaw toward block center
+        double dx = center.x - eyePos.x;
+        double dy = center.y - eyePos.y;
+        double dz = center.z - eyePos.z;
+        double distXZ = Math.sqrt(dx * dx + dz * dz);
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) Math.toDegrees(-Math.atan2(dy, distXZ));
+        mc.player.setYaw(yaw);
+        mc.player.setHeadYaw(yaw);
+        mc.player.setPitch(pitch);
+
+        // Cancel any previous block break session
+        if (activeBlockBreak != null) {
+            finishBlockBreak(mc, "REPLACED", false);
+        }
+
+        boolean started = mc.interactionManager.attackBlock(pos, face);
+        boolean brokenNow = mc.world.getBlockState(pos).isAir();
+
+        if (durationTicks == 1 || brokenNow) {
+            JsonObject res = new JsonObject();
+            res.addProperty("attacked", started);
+            res.addProperty("broken", brokenNow);
+            res.addProperty("durationTicks", 1);
+            res.addProperty("direction", face.asString().toUpperCase(Locale.ROOT));
+            JsonObject posObj = new JsonObject();
+            posObj.addProperty("x", x);
+            posObj.addProperty("y", y);
+            posObj.addProperty("z", z);
+            res.add("pos", posObj);
+            future.complete(McpProtocol.success(reqId, res));
+            return;
+        }
+
+        activeBlockBreak = new ActiveBlockBreak(owner, reqId, pos, face, durationTicks, future);
+    }
+
+    /** Must be called on Render thread. */
     public static void startMovement(
         MinecraftClient mc,
         WebSocket owner,
@@ -133,6 +351,15 @@ public class McpTickController {
     ) {
         if (mc.player == null || mc.world == null) {
             future.complete(McpProtocol.error(reqId, McpProtocol.ERR_NOT_IN_WORLD, "Người chơi chưa tham gia thế giới."));
+            return;
+        }
+        if (mc.currentScreen != null) {
+            JsonObject res = new JsonObject();
+            res.addProperty("completed", false);
+            res.addProperty("reason", "SCREEN_OPENED");
+            res.addProperty("durationMs", 0);
+            res.add("keys", new JsonArray());
+            future.complete(McpProtocol.success(reqId, res));
             return;
         }
 
@@ -155,7 +382,6 @@ public class McpTickController {
         }
         durationMs = Math.max(50, Math.min(durationMs, MAX_MOVEMENT_MS));
 
-        // Release any previous movement session before starting a new one
         if (activeMovement != null) {
             finishMovement(mc, "REPLACED");
         }
@@ -188,7 +414,7 @@ public class McpTickController {
         ActiveMovement session = new ActiveMovement(owner, reqId, durationMs, deadlineNanos, keys, names, future);
         activeMovement = session;
 
-        // Safety timer guarantees keys are released on Render thread even if client tick slows down or stalls
+        // Safety timer guarantees keys are released on Render thread even if client tick stalls
         session.fallbackTimer = RELEASE_TIMER.schedule(() -> {
             mc.execute(() -> {
                 if (activeMovement == session && !session.finished) {
@@ -198,23 +424,44 @@ public class McpTickController {
         }, durationMs, TimeUnit.MILLISECONDS);
     }
 
-    /** Releases all currently held movement keys if owned by the closing connection (safe from any thread). */
-    public static void releaseMovementIfOwned(WebSocket conn) {
+    /** Releases movement keys, key holds, and block breaking owned by closing WebSocket connection. */
+    public static void releaseIfOwned(WebSocket conn) {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (mc == null) return;
         mc.execute(() -> {
             if (activeMovement != null && !activeMovement.finished && activeMovement.owner == conn) {
                 finishMovement(mc, "DISCONNECTED");
             }
+            for (int i = KEY_HOLDS.size() - 1; i >= 0; i--) {
+                ActiveKeyHold hold = KEY_HOLDS.get(i);
+                if (hold.owner == conn) {
+                    KEY_HOLDS.remove(i);
+                    releaseKeyHold(mc, hold, "DISCONNECTED");
+                }
+            }
+            if (activeBlockBreak != null && !activeBlockBreak.finished && activeBlockBreak.owner == conn) {
+                finishBlockBreak(mc, "DISCONNECTED", false);
+            }
         });
     }
 
-    /** Releases all movement keys and cancels waiters on shutdown (Render thread). */
+    /** Backward-compatible alias. */
+    public static void releaseMovementIfOwned(WebSocket conn) {
+        releaseIfOwned(conn);
+    }
+
+    /** Releases all held keys, breaks, and waiters on shutdown (Render thread). */
     public static void onClientStopping(MinecraftClient mc) {
         if (activeMovement != null) {
             finishMovement(mc, "CLIENT_STOPPING");
         }
-        // Fail any pending tick waiters gracefully
+        for (int i = KEY_HOLDS.size() - 1; i >= 0; i--) {
+            ActiveKeyHold hold = KEY_HOLDS.remove(i);
+            releaseKeyHold(mc, hold, "CLIENT_STOPPING");
+        }
+        if (activeBlockBreak != null) {
+            finishBlockBreak(mc, "CLIENT_STOPPING", false);
+        }
         for (TickWaiter w : WAITERS) {
             if (!w.future.isDone()) {
                 w.future.complete(McpProtocol.error(w.reqId, McpProtocol.ERR_INTERNAL, "Minecraft client đang dừng."));
@@ -224,7 +471,56 @@ public class McpTickController {
         RELEASE_TIMER.shutdownNow();
     }
 
-    /** Always releases held keys on the Render thread and completes the movement future. */
+    private static void releaseKeyHold(MinecraftClient mc, ActiveKeyHold hold, String reason) {
+        if (hold.released) return;
+        hold.released = true;
+        try {
+            if (mc.keyboard != null && mc.getWindow() != null) {
+                ((KeyboardInvoker) mc.keyboard).mcpmc$onKey(mc.getWindow().getHandle(), GLFW.GLFW_RELEASE, hold.keyInput);
+            }
+        } catch (Throwable ignored) {}
+
+        if (!hold.future.isDone()) {
+            JsonObject res = new JsonObject();
+            res.addProperty("pressed", true);
+            res.addProperty("key", hold.keyName);
+            res.addProperty("keyCode", hold.keyCode);
+            res.addProperty("modifiers", hold.modifiers);
+            res.addProperty("holdTicks", hold.holdTicks);
+            res.addProperty("reason", reason);
+            res.addProperty("screenClass", mc.currentScreen != null ? mc.currentScreen.getClass().getSimpleName() : "NONE");
+            hold.future.complete(McpProtocol.success(hold.reqId, res));
+        }
+    }
+
+    private static void finishBlockBreak(MinecraftClient mc, String reason, boolean broken) {
+        ActiveBlockBreak brk = activeBlockBreak;
+        if (brk == null || brk.finished) return;
+        brk.finished = true;
+        activeBlockBreak = null;
+
+        try {
+            if (mc.interactionManager != null) {
+                mc.interactionManager.cancelBlockBreaking();
+            }
+        } catch (Throwable ignored) {}
+
+        if (!brk.future.isDone()) {
+            JsonObject res = new JsonObject();
+            res.addProperty("attacked", true);
+            res.addProperty("broken", broken);
+            res.addProperty("reason", reason);
+            res.addProperty("durationTicks", brk.elapsedTicks);
+            res.addProperty("direction", brk.face.asString().toUpperCase(Locale.ROOT));
+            JsonObject posObj = new JsonObject();
+            posObj.addProperty("x", brk.pos.getX());
+            posObj.addProperty("y", brk.pos.getY());
+            posObj.addProperty("z", brk.pos.getZ());
+            res.add("pos", posObj);
+            brk.future.complete(McpProtocol.success(brk.reqId, res));
+        }
+    }
+
     private static void finishMovement(MinecraftClient mc, String reason) {
         ActiveMovement session = activeMovement;
         if (session == null || session.finished) return;
@@ -239,7 +535,6 @@ public class McpTickController {
             for (KeyBinding key : session.pressedKeys) {
                 key.setPressed(false);
             }
-            // Extra safeguard: ensure all 7 movement keys are released
             if (mc.options != null) {
                 mc.options.forwardKey.setPressed(false);
                 mc.options.backKey.setPressed(false);
